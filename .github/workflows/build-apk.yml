@@ -6,6 +6,8 @@
 #   3) lo deja como artefacto y como Release descargable.
 #
 # El icono (logo GN3 Nómina) ya viene incluido dentro del proyecto.
+# Cada compilación recibe como versión el número de ejecución; la app instalada compara ese
+# número con el del último Release para avisar de versiones nuevas (el repositorio debe ser público).
 # Opcional: en Settings > Secrets and variables > Actions > Variables, crea APP_URL
 #           para cambiar la dirección de la página sin editar el proyecto.
 
@@ -81,6 +83,14 @@ jobs:
           sed -i "s|<string name=\"app_url\">[^<]*</string>|<string name=\"app_url\">${esc}</string>|" "$f"
           grep app_url "$f"
 
+      - name: Repositorio donde la app buscará actualizaciones
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          f=$(find "$PROJECT_DIR" -path '*/res/values/strings.xml' -print -quit)
+          sed -i "s|<string name=\"github_repo\">[^<]*</string>|<string name=\"github_repo\">${REPO}</string>|" "$f"
+          grep github_repo "$f"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -97,13 +107,14 @@ jobs:
       - name: Compilar APK
         env:
           NAME: ${{ matrix.name }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           cd "$PROJECT_DIR"
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            ./gradlew --no-daemon assembleDebug
+            ./gradlew --no-daemon assembleDebug -PbuildNumber="$BUILD_NUMBER"
           else
-            gradle --no-daemon assembleDebug
+            gradle --no-daemon assembleDebug -PbuildNumber="$BUILD_NUMBER"
           fi
           apk=$(find . -path '*/build/outputs/apk/debug/*.apk' -print -quit)
           if [ -z "$apk" ]; then echo "::error::No se generó el APK"; exit 1; fi
