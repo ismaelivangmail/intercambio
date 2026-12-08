@@ -1,0 +1,124 @@
+# Coloca este archivo en tu repositorio en:  .github/workflows/build-apk.yml
+#
+# Cada vez que subas un .zip (en cualquier carpeta), esta Action:
+#   1) lo descomprime y localiza el proyecto Android (settings.gradle),
+#   2) compila el APK,
+#   3) lo deja como artefacto y como Release descargable.
+#
+# El icono (logo GN3 Nómina) ya viene incluido dentro del proyecto.
+# Opcional: en Settings > Secrets and variables > Actions > Variables, crea APP_URL
+#           para cambiar la dirección de la página sin editar el proyecto.
+
+name: Crear APK desde ZIP
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      count: ${{ steps.find.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Buscar archivos ZIP
+        id: find
+        run: |
+          mapfile -t zips < <(find . -type f -iname '*.zip' -not -path './.git/*' | sort)
+          count=${#zips[@]}
+          if [ "$count" -eq 0 ]; then
+            matrix='{"include":[]}'
+          else
+            matrix=$(printf '%s\n' "${zips[@]}" | jq -R . | jq -sc 'to_entries | {include: map({zip: .value, idx: .key, name: (.value | split("/") | last | sub("\\.[zZ][iI][pP]$"; "") | gsub("[^A-Za-z0-9_.-]"; "_"))})}')
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "ZIPs encontrados: $count"
+          printf '%s\n' "${zips[@]}"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descomprimir y localizar el proyecto Android
+        env:
+          ZIP: ${{ matrix.zip }}
+        run: |
+          rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/proj"
+          settings=$(find "$RUNNER_TEMP/proj" -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/__MACOSX/*' -print -quit)
+          if [ -z "$settings" ]; then
+            echo "::error::El ZIP '$ZIP' no contiene un proyecto Android (no encontré settings.gradle)."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+          echo "Proyecto: $(dirname "$settings")"
+
+      - name: Dirección de la página (opcional, variable APP_URL)
+        if: ${{ vars.APP_URL != '' }}
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          f=$(find "$PROJECT_DIR" -path '*/res/values/strings.xml' -print -quit)
+          esc=$(printf '%s' "$APP_URL" | sed 's/[&|\\]/\\&/g')
+          sed -i "s|<string name=\"app_url\">[^<]*</string>|<string name=\"app_url\">${esc}</string>|" "$f"
+          grep app_url "$f"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Compilar APK
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug
+          else
+            gradle --no-daemon assembleDebug
+          fi
+          apk=$(find . -path '*/build/outputs/apk/debug/*.apk' -print -quit)
+          if [ -z "$apk" ]; then echo "::error::No se generó el APK"; exit 1; fi
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$apk" "$GITHUB_WORKSPACE/dist/${NAME}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.idx }}-${{ matrix.name }}
+          path: dist/${{ matrix.name }}.apk
+
+      - name: Publicar Release con el APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ matrix.idx }}
+          name: ${{ matrix.name }} (build ${{ github.run_number }})
+          body: "APK generado automáticamente desde `${{ matrix.zip }}`."
+          files: dist/${{ matrix.name }}.apk
